@@ -47,10 +47,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
-import org.json.JSONObject
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import kotlin.math.abs
 
@@ -69,7 +68,6 @@ class OverlayService : Service() {
     private var screenHeight = 0
     private var screenDensity = 0
     private var currentLang = "ja"
-    private var geminiApiKey = ""
 
     private lateinit var recognizer: TextRecognizer
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -90,9 +88,8 @@ class OverlayService : Service() {
             intent?.getParcelableExtra("data")
         }
         currentLang = intent?.getStringExtra("lang") ?: "ja"
-        geminiApiKey = intent?.getStringExtra("apiKey") ?: ""
 
-        if (resultCode != Activity.RESULT_OK || data == null || geminiApiKey.isEmpty()) {
+        if (resultCode != Activity.RESULT_OK || data == null) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -286,89 +283,33 @@ class OverlayService : Service() {
         }
     }
 
-    private fun translateBatchWithGemini(texts: List<String>): List<String> {
-        val cleanKey = geminiApiKey.replace(Regex("\\s+"), "")
-        val models = listOf(
-            "gemini-4-hydrogen",
-            "gemini-2.5-flash",
-            "gemini-flash-latest"
-        )
-
-        val inputArray = JSONArray()
-        texts.forEach { inputArray.put(it) }
-
-        val prompt = """
-            Você é um tradutor profissional de mangás (estilo scan/fansub) para português brasileiro (PT-BR).
-            Traduza os diálogos abaixo de forma natural, fluida, informal quando combinar com a cena e concisa para caber dentro de balões de mangá.
-            Corrija eventuais erros de OCR pelo contexto.
-            Retorne EXCLUSIVAMENTE um array JSON de strings com exatamente ${texts.size} elementos na mesma ordem.
-
-            Textos:
-            $inputArray
-        """.trimIndent()
-
-        val body = JSONObject().apply {
-            put("contents", JSONArray().put(
-                JSONObject().put("parts", JSONArray().put(
-                    JSONObject().put("text", prompt)
-                ))
-            ))
-            put("generationConfig", JSONObject().apply {
-                put("temperature", 0.3)
-                put("responseMimeType", "application/json")
-            })
+    private fun translateWithGoogleOnline(text: String, sourceLang: String): String {
+        val encoded = URLEncoder.encode(text, "UTF-8")
+        val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sourceLang&tl=pt&dt=t&q=$encoded")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("User-Agent", "Mozilla/5.0")
+            connectTimeout = 10000
+            readTimeout = 10000
         }
 
-        var lastError = "Nenhum modelo respondeu."
+        val status = conn.responseCode
+        val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+        val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        conn.disconnect()
 
-        for (model in models) {
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$cleanKey")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                connectTimeout = 15000
-                readTimeout = 25000
-                doOutput = true
-            }
-
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
-
-            val status = conn.responseCode
-            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            conn.disconnect()
-
-            if (status == 404) {
-                lastError = "404 no modelo $model"
-                continue
-            }
-
-            if (status !in 200..299) {
-                throw RuntimeException("Erro Gemini ($status em $model):${responseText.take(120)}")
-            }
-
-            val json = JSONObject(responseText)
-            val rawContent = json.getJSONArray("candidates")
-                .getJSONObject(0)
-                .getJSONObject("content")
-                .getJSONArray("parts")
-                .getJSONObject(0)
-                .getString("text")
-                .trim()
-                .removePrefix("```json")
-                .removePrefix("```")
-                .removeSuffix("```")
-                .trim()
-
-            val translatedArray = JSONArray(rawContent)
-            val result = mutableListOf<String>()
-            for (i in 0 until translatedArray.length()) {
-                result.add(translatedArray.getString(i))
-            }
-            return result
+        if (status !in 200..299) {
+            throw RuntimeException("Erro Google Tradutor ($status)")
         }
 
-        throw RuntimeException("Erro Gemini (404): $lastError")
+        val rootArray = JSONArray(responseText)
+        val sentencesArray = rootArray.getJSONArray(0)
+        val result = StringBuilder()
+        for (i in 0 until sentencesArray.length()) {
+            val part = sentencesArray.getJSONArray(i).optString(0, "")
+            result.append(part)
+        }
+        return result.toString().trim()
     }
 
     private fun captureAndTranslate() {
@@ -426,13 +367,19 @@ class OverlayService : Service() {
                     }
 
                     val translations = withContext(Dispatchers.IO) {
-                        translateBatchWithGemini(blocks.map { it.text })
+                        blocks.map { block ->
+                            try {
+                                translateWithGoogleOnline(block.text, currentLang)
+                            } catch (_: Exception) {
+                                block.text
+                            }
+                        }
                     }
 
                     translationContainer.removeAllViews()
                     for (i in blocks.indices) {
                         val box = blocks[i].box
-                        val translated = translations.getOrNull(i) ?: blocks[i].text
+                        val translated = translations[i]
 
                         val bubbleBg = GradientDrawable().apply {
                             setColor(Color.parseColor("#FAFFFFFF"))
