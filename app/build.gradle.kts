@@ -4,11 +4,12 @@ plugins {
 }
 
 android {
-    namespace = "com.example.mangascantranslator"
+    namespace = "com.example.mangascanbr"
+
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.example.mangascantranslator"
+        applicationId = "com.example.mangascanbr"
         minSdk = 26
         targetSdk = 34
         versionCode = 1
