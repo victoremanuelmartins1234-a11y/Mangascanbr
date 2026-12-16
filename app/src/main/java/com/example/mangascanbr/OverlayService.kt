@@ -287,14 +287,12 @@ class OverlayService : Service() {
     }
 
     private fun translateBatchWithGemini(texts: List<String>): List<String> {
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$geminiApiKey")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            connectTimeout = 15000
-            readTimeout = 25000
-            doOutput = true
-        }
+        val cleanKey = geminiApiKey.replace(Regex("\\s+"), "")
+        val models = listOf(
+            "gemini-4-hydrogen",
+            "gemini-2.5-flash",
+            "gemini-flash-latest"
+        )
 
         val inputArray = JSONArray()
         texts.forEach { inputArray.put(it) }
@@ -321,36 +319,56 @@ class OverlayService : Service() {
             })
         }
 
-        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+        var lastError = "Nenhum modelo respondeu."
 
-        val status = conn.responseCode
-        val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-        val responseText = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        conn.disconnect()
+        for (model in models) {
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$cleanKey")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                connectTimeout = 15000
+                readTimeout = 25000
+                doOutput = true
+            }
 
-        if (status !in 200..299) {
-            throw RuntimeException("Erro Gemini ($status):${responseText.take(120)}")
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            conn.disconnect()
+
+            if (status == 404) {
+                lastError = "404 no modelo $model"
+                continue
+            }
+
+            if (status !in 200..299) {
+                throw RuntimeException("Erro Gemini ($status em $model):${responseText.take(120)}")
+            }
+
+            val json = JSONObject(responseText)
+            val rawContent = json.getJSONArray("candidates")
+                .getJSONObject(0)
+                .getJSONObject("content")
+                .getJSONArray("parts")
+                .getJSONObject(0)
+                .getString("text")
+                .trim()
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+
+            val translatedArray = JSONArray(rawContent)
+            val result = mutableListOf<String>()
+            for (i in 0 until translatedArray.length()) {
+                result.add(translatedArray.getString(i))
+            }
+            return result
         }
 
-        val json = JSONObject(responseText)
-        val rawContent = json.getJSONArray("candidates")
-            .getJSONObject(0)
-            .getJSONObject("content")
-            .getJSONArray("parts")
-            .getJSONObject(0)
-            .getString("text")
-            .trim()
-            .removePrefix("```json")
-            .removePrefix("```")
-            .removeSuffix("```")
-            .trim()
-
-        val translatedArray = JSONArray(rawContent)
-        val result = mutableListOf<String>()
-        for (i in 0 until translatedArray.length()) {
-            result.add(translatedArray.getString(i))
-        }
-        return result
+        throw RuntimeException("Erro Gemini (404): $lastError")
     }
 
     private fun captureAndTranslate() {
