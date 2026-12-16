@@ -18,6 +18,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -35,36 +36,44 @@ class MainActivity : AppCompatActivity() {
 
     private var selectedLang = "ja"
     private var autoMode = true
+    private lateinit var apiKeyInput: EditText
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            savePrefs(selectedLang, autoMode)
+            val apiKey = apiKeyInput.text.toString().trim()
+            if (apiKey.isEmpty()) {
+                Toast.makeText(this, "Insira a chave da API do Gemini.", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+            savePrefs(selectedLang, autoMode, apiKey)
 
             val serviceIntent = Intent(this, OverlayService::class.java).apply {
                 putExtra("resultCode", result.resultCode)
                 putExtra("data", result.data)
                 putExtra("lang", selectedLang)
                 putExtra("autoMode", autoMode)
+                putExtra("apiKey", apiKey)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent)
             } else {
                 startService(serviceIntent)
             }
-            Toast.makeText(this, "Mascote flutuante ativado! Abra o Chrome.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Mascote flutuante ativado! Abra o Moe Browser.", Toast.LENGTH_LONG).show()
             moveTaskToBack(true)
         } else {
             Toast.makeText(this, "Permissão de captura negada.", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun savePrefs(lang: String, auto: Boolean) {
+    private fun savePrefs(lang: String, auto: Boolean, apiKey: String) {
         getSharedPreferences("mangascan_prefs", Context.MODE_PRIVATE)
             .edit()
             .putString("selected_lang", lang)
             .putBoolean("auto_mode", auto)
+            .putString("gemini_api_key", apiKey)
             .apply()
     }
 
@@ -95,6 +104,7 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("mangascan_prefs", Context.MODE_PRIVATE)
         selectedLang = prefs.getString("selected_lang", "ja") ?: "ja"
         autoMode = prefs.getBoolean("auto_mode", true)
+        val savedKey = prefs.getString("gemini_api_key", "") ?: ""
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#FFFDF9"))
@@ -144,7 +154,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "Tradutor flutuante de mangás"
+            text = "Tradutor flutuante com Gemini 3.5 Flash Lite"
             textSize = 13f
             setTextColor(Color.parseColor("#6B7080"))
             gravity = Gravity.CENTER
@@ -159,6 +169,29 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(18) }
+        }
+
+        val keyLabel = TextView(this).apply {
+            text = "Chave da API (Gemini)"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#3A3D4D"))
+            setPadding(0, 0, 0, dp(6))
+        }
+
+        apiKeyInput = EditText(this).apply {
+            setText(savedKey)
+            hint = "Cole sua chave API aqui"
+            textSize = 13f
+            setTextColor(Color.parseColor("#3A3D4D"))
+            setHintTextColor(Color.parseColor("#8B949E"))
+            isSingleLine = true
+            background = roundedBg("#FFFDF9", 12, "#8ECAE6", 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
         }
 
         val langLabel = TextView(this).apply {
@@ -207,7 +240,7 @@ class MainActivity : AppCompatActivity() {
                 3 -> "ko"
                 else -> "ja"
             }
-            savePrefs(selectedLang, autoMode)
+            savePrefs(selectedLang, autoMode, apiKeyInput.text.toString().trim())
         }
 
         val divider = View(this).apply {
@@ -229,10 +262,12 @@ class MainActivity : AppCompatActivity() {
             isChecked = autoMode
             setOnCheckedChangeListener { _, isChecked ->
                 autoMode = isChecked
-                savePrefs(selectedLang, autoMode)
+                savePrefs(selectedLang, autoMode, apiKeyInput.text.toString().trim())
             }
         }
 
+        configCard.addView(keyLabel)
+        configCard.addView(apiKeyInput)
         configCard.addView(langLabel)
         configCard.addView(radioGroup)
         configCard.addView(divider)
@@ -257,22 +292,6 @@ class MainActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(12) }
-            }
-        }
-
-        val btnReader = createStyledButton(
-            "Abrir Leitor Interno (Mais Rápido)",
-            "#8ECAE6",
-            "#3A3D4D",
-            "#3A3D4D"
-        ).apply {
-            setOnClickListener {
-                savePrefs(selectedLang, autoMode)
-                val readerIntent = Intent(this@MainActivity, ReaderActivity::class.java).apply {
-                    putExtra("lang", selectedLang)
-                    putExtra("autoMode", autoMode)
-                }
-                startActivity(readerIntent)
             }
         }
 
@@ -306,7 +325,12 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, "Primeiro libere a sobreposição (botão 1).", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                savePrefs(selectedLang, autoMode)
+                val apiKey = apiKeyInput.text.toString().trim()
+                if (apiKey.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "Insira a chave da API.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                savePrefs(selectedLang, autoMode, apiKey)
                 val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
             }
@@ -325,7 +349,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tipCard = TextView(this).apply {
-            text = "Dica: use o Leitor Interno para traduzir direto sem captura de tela, ou o modo flutuante para outros apps. Segure o mascote para retraduzir."
+            text = "Dica: toque normalmente para passar de página. Toque no mascote para traduzir/limpar e segure para fechar."
             textSize = 12f
             setTextColor(Color.parseColor("#3A3D4D"))
             background = roundedBg("#FFDAC1", 14, "#3A3D4D", 1)
@@ -341,7 +365,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(title)
         root.addView(subtitle)
         root.addView(configCard)
-        root.addView(btnReader)
         root.addView(btnOverlay)
         root.addView(btnStart)
         root.addView(btnStop)
