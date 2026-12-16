@@ -12,10 +12,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -29,20 +27,17 @@ import androidx.core.app.ActivityCompat
 class MainActivity : AppCompatActivity() {
 
     private var selectedLang = "ja"
-    private lateinit var apiKeyInput: EditText
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val apiKey = apiKeyInput.text.toString().trim()
-            savePrefs(apiKey, selectedLang)
+            saveLang(selectedLang)
 
             val serviceIntent = Intent(this, OverlayService::class.java).apply {
                 putExtra("resultCode", result.resultCode)
                 putExtra("data", result.data)
                 putExtra("lang", selectedLang)
-                putExtra("apiKey", apiKey)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent)
@@ -56,10 +51,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun savePrefs(apiKey: String, lang: String) {
+    private fun saveLang(lang: String) {
         getSharedPreferences("mangascan_prefs", Context.MODE_PRIVATE)
             .edit()
-            .putString("gemini_api_key", apiKey)
             .putString("selected_lang", lang)
             .apply()
     }
@@ -84,7 +78,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         val prefs = getSharedPreferences("mangascan_prefs", Context.MODE_PRIVATE)
-        val savedKey = prefs.getString("gemini_api_key", "") ?: ""
         selectedLang = prefs.getString("selected_lang", "ja") ?: "ja"
 
         val scroll = ScrollView(this).apply {
@@ -97,7 +90,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(36), dp(20), dp(28))
         }
 
-        // Cabeçalho
         val title = TextView(this).apply {
             text = "MangaScanBR"
             textSize = 26f
@@ -107,41 +99,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "Tradutor flutuante com IA para mangás"
+            text = "Tradutor flutuante para mangás"
             textSize = 13f
             setTextColor(Color.parseColor("#9AA0A6"))
             gravity = Gravity.CENTER
             setPadding(0, dp(4), 0, dp(24))
         }
 
-        // Cartão de Configurações
         val configCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg("#1A1D24", 16, "#2A2F3A")
             setPadding(dp(18), dp(18), dp(18), dp(18))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(18) }
-        }
-
-        val keyLabel = TextView(this).apply {
-            text = "Chave da API do Gemini (Google AI Studio)"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#E8EAED"))
-            setPadding(0, 0, 0, dp(8))
-        }
-
-        apiKeyInput = EditText(this).apply {
-            hint = "Cole sua chave AIza... aqui"
-            setHintTextColor(Color.parseColor("#6E7681"))
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            setText(savedKey)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            background = roundedBg("#12141A", 10, "#30363D")
-            setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -153,7 +121,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#E8EAED"))
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(10))
         }
 
         val radioGroup = RadioGroup(this).apply {
@@ -192,15 +160,12 @@ class MainActivity : AppCompatActivity() {
                 3 -> "ko"
                 else -> "ja"
             }
-            savePrefs(apiKeyInput.text.toString().trim(), selectedLang)
+            saveLang(selectedLang)
         }
 
-        configCard.addView(keyLabel)
-        configCard.addView(apiKeyInput)
         configCard.addView(langLabel)
         configCard.addView(radioGroup)
 
-        // Botões de Ação
         fun createStyledButton(label: String, bgHex: String, textHex: String = "#FFFFFF"): Button {
             return Button(this).apply {
                 text = label
@@ -233,16 +198,11 @@ class MainActivity : AppCompatActivity() {
 
         val btnStart = createStyledButton("2. Iniciar Tradutor Flutuante", "#7C4DFF").apply {
             setOnClickListener {
-                val key = apiKeyInput.text.toString().trim()
-                if (key.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "Cole sua chave da API do Gemini primeiro.", Toast.LENGTH_LONG).show()
-                    return@setOnClickListener
-                }
                 if (!Settings.canDrawOverlays(this@MainActivity)) {
                     Toast.makeText(this@MainActivity, "Primeiro libere a sobreposição (botão 1).", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                savePrefs(key, selectedLang)
+                saveLang(selectedLang)
                 val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
             }
