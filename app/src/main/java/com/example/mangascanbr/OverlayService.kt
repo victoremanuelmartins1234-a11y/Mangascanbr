@@ -91,13 +91,13 @@ class OverlayService : Service() {
 
     private var isTranslating = false
     private var lastBaselineSample: IntArray? = null
-    private var pendingScrollSample: IntArray? = null
-    private var stableTicks = 0
+    private var lastMotionTimeMs = 0L
+    private var clearedForScroll = false
 
     private data class DetectedBlock(val box: Rect, val text: String)
     private data class MutableBlock(val box: Rect, val parts: MutableList<DetectedBlock>)
 
-    // Só retraduz depois que a rolagem estabiliza (~700ms parada), sem apagar no meio do arrasto
+    // Limpa os balões ao iniciar a rolagem e dispara a tradução assim que o movimento para por ~200ms
     private val autoCheckRunnable = object : Runnable {
         override fun run() {
             if (!autoMode) return
@@ -105,34 +105,29 @@ class OverlayService : Service() {
             if (!isTranslating) {
                 val sample = acquireSampleSafely()
                 if (sample != null) {
+                    val now = android.os.SystemClock.elapsedRealtime()
                     val baseline = lastBaselineSample
                     if (baseline == null) {
                         lastBaselineSample = sample
-                        pendingScrollSample = null
-                        stableTicks = 0
+                        lastMotionTimeMs = now
+                        clearedForScroll = false
                     } else if (hasScreenChanged(baseline, sample)) {
-                        val pending = pendingScrollSample
-                        if (pending != null && !hasScreenChanged(pending, sample)) {
-                            stableTicks++
-                        } else {
-                            pendingScrollSample = sample
-                            stableTicks = 0
+                        if (!clearedForScroll) {
+                            translationContainer?.removeAllViews()
+                            translationContainer?.visibility = View.GONE
+                            clearedForScroll = true
                         }
-
-                        if (stableTicks >= 2) {
-                            lastBaselineSample = null
-                            pendingScrollSample = null
-                            stableTicks = 0
-                            captureAndTranslate(silentEmpty = true)
-                        }
-                    } else {
-                        pendingScrollSample = null
-                        stableTicks = 0
+                        lastBaselineSample = sample
+                        lastMotionTimeMs = now
+                    } else if (clearedForScroll && (now - lastMotionTimeMs) >= 200L) {
+                        lastBaselineSample = sample
+                        clearedForScroll = false
+                        captureAndTranslate(silentEmpty = true)
                     }
                 }
             }
 
-            mainHandler.postDelayed(this, 350L)
+            mainHandler.postDelayed(this, 140L)
         }
     }
 
@@ -182,7 +177,7 @@ class OverlayService : Service() {
         setupOverlayViews()
 
         if (autoMode) {
-            mainHandler.postDelayed(autoCheckRunnable, 1000L)
+            mainHandler.postDelayed(autoCheckRunnable, 600L)
         }
 
         return START_NOT_STICKY
@@ -202,7 +197,7 @@ class OverlayService : Service() {
 
         val notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("MangaScanBR ativo")
-            .setContentText("Toque no mascote para traduzir/limpar ou segure para fechar.")
+            .setContentText("Role a página para atualizar os balões ou toque no mascote.")
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .build()
 
@@ -391,7 +386,7 @@ class OverlayService : Service() {
                             if (container.visibility == View.VISIBLE) {
                                 container.removeAllViews()
                                 container.visibility = View.GONE
-                                scheduleBaselineCapture(250L)
+                                scheduleBaselineCapture(200L)
                             } else {
                                 captureAndTranslate(silentEmpty = false)
                             }
@@ -422,7 +417,6 @@ class OverlayService : Service() {
         }
     }
 
-    // Amostra apenas a área central de leitura (ignora barra de status/URL e navegação)
     private fun sampleFrameLuma(image: Image): IntArray {
         val plane = image.planes[0]
         val buffer = plane.buffer
@@ -466,25 +460,30 @@ class OverlayService : Service() {
         if (prev.size != curr.size) return false
         var changed = 0
         for (i in curr.indices) {
-            if (abs(curr[i] - prev[i]) > 30) {
+            if (abs(curr[i] - prev[i]) > 22) {
                 changed++
             }
         }
-        return changed.toFloat() / curr.size > 0.18f
+        return changed.toFloat() / curr.size > 0.08f
     }
 
-    private fun scheduleBaselineCapture(delayMs: Long = 350L) {
+    private fun scheduleBaselineCapture(delayMs: Long = 200L) {
         if (!autoMode) return
         mainHandler.postDelayed({
             if (!isTranslating) {
                 val sample = acquireSampleSafely()
                 if (sample != null) {
                     lastBaselineSample = sample
-                    pendingScrollSample = null
-                    stableTicks = 0
+                    lastMotionTimeMs = android.os.SystemClock.elapsedRealtime()
+                    clearedForScroll = false
                 }
             }
         }, delayMs)
+    }
+
+    private fun normalizeCacheKey(sourceLang: String, text: String, prefix: String): String {
+        val compact = text.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{N}]+"), "")
+        return "$prefix|$sourceLang|$compact"
     }
 
     private fun copyImageToBitmap(image: Image): Bitmap {
@@ -598,14 +597,14 @@ class OverlayService : Service() {
         }
     }
 
-    // Traduz todos os balões da página em uma única requisição para economizar cota e manter contexto
     private fun translateBatchWithGemini(texts: List<String>, sourceLang: String): List<String> {
         val result = MutableList(texts.size) { "" }
         val missingIndices = mutableListOf<Int>()
         val missingTexts = mutableListOf<String>()
 
         for (i in texts.indices) {
-            val cached = translationCache["ai|$sourceLang|${texts[i]}"]
+            val key = normalizeCacheKey(sourceLang, texts[i], "ai")
+            val cached = translationCache[key]
             if (cached != null) {
                 result[i] = cached
             } else {
@@ -677,8 +676,8 @@ class OverlayService : Service() {
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                connectTimeout = 9000
-                readTimeout = 15000
+                connectTimeout = 8000
+                readTimeout = 13000
                 doOutput = true
             }
 
@@ -714,7 +713,7 @@ class OverlayService : Service() {
                 val finalVal = if (translated.isNotEmpty()) translated else texts[originalIndex]
                 result[originalIndex] = finalVal
                 if (translated.isNotEmpty()) {
-                    translationCache["ai|$sourceLang|${texts[originalIndex]}"] = translated
+                    translationCache[normalizeCacheKey(sourceLang, texts[originalIndex], "ai")] = translated
                 }
             }
             return result
@@ -775,8 +774,8 @@ class OverlayService : Service() {
     }
 
     private fun translateWithGoogleOnline(text: String, sourceLang: String): String {
-        val cacheKey = "gt|$sourceLang|$text"
-        translationCache[cacheKey]?.let { return it }
+        val key = normalizeCacheKey(sourceLang, text, "gt")
+        translationCache[key]?.let { return it }
 
         val encoded = URLEncoder.encode(text, "UTF-8")
         val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sourceLang&tl=pt&dt=t&q=$encoded")
@@ -808,9 +807,21 @@ class OverlayService : Service() {
         }
         val finalText = result.toString().trim()
         if (finalText.isNotEmpty()) {
-            translationCache[cacheKey] = finalText
+            translationCache[key] = finalText
         }
         return finalText
+    }
+
+    private fun flashDoneBadge() {
+        val badge = statusBadge ?: return
+        badge.text = "OK"
+        badge.visibility = View.VISIBLE
+        mainHandler.postDelayed({
+            if (!isTranslating) {
+                badge.text = if (useAi) "IA" else "..."
+                badge.visibility = View.GONE
+            }
+        }, 650L)
     }
 
     private fun captureAndTranslate(silentEmpty: Boolean) {
@@ -821,9 +832,9 @@ class OverlayService : Service() {
 
         isTranslating = true
         btn.visibility = View.INVISIBLE
+        container.removeAllViews()
         container.visibility = View.GONE
 
-        // Descarta frame antigo para garantir captura limpa sem os balões
         try {
             imageReader?.acquireLatestImage()?.close()
         } catch (_: Exception) {
@@ -852,10 +863,11 @@ class OverlayService : Service() {
                 if (!silentEmpty) {
                     Toast.makeText(this, "Não foi possível capturar a tela. Tente novamente.", Toast.LENGTH_SHORT).show()
                 }
-                scheduleBaselineCapture(300L)
+                scheduleBaselineCapture(200L)
                 return@postDelayed
             }
 
+            statusBadge?.text = if (useAi) "IA" else "..."
             statusBadge?.visibility = View.VISIBLE
 
             serviceScope.launch {
@@ -882,6 +894,7 @@ class OverlayService : Service() {
                     if (blocks.isEmpty()) {
                         container.removeAllViews()
                         container.visibility = View.GONE
+                        statusBadge?.visibility = View.GONE
                         if (!silentEmpty) {
                             Toast.makeText(this@OverlayService, "Nenhum texto encontrado.", Toast.LENGTH_SHORT).show()
                         }
@@ -907,19 +920,20 @@ class OverlayService : Service() {
                     }
 
                     renderBubbles(container, blocks, translations)
+                    flashDoneBadge()
                 } catch (e: Exception) {
+                    statusBadge?.visibility = View.GONE
                     Toast.makeText(
                         this@OverlayService,
                         e.message ?: "Erro ao traduzir",
                         Toast.LENGTH_LONG
                     ).show()
                 } finally {
-                    statusBadge?.visibility = View.GONE
                     isTranslating = false
-                    scheduleBaselineCapture(350L)
+                    scheduleBaselineCapture(200L)
                 }
             }
-        }, 120L)
+        }, 70L)
     }
 
     private fun renderBubbles(
@@ -977,8 +991,8 @@ class OverlayService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         isTranslating = false
         lastBaselineSample = null
-        pendingScrollSample = null
-        stableTicks = 0
+        lastMotionTimeMs = 0L
+        clearedForScroll = false
 
         val wm = windowManager
         floatingButton?.let {
