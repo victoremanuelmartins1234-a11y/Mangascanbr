@@ -1,6 +1,7 @@
 package com.example.mangascanbr
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -36,44 +37,55 @@ class MainActivity : AppCompatActivity() {
 
     private var selectedLang = "ja"
     private var autoMode = true
+    private var useAi = true
     private lateinit var apiKeyInput: EditText
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val apiKey = apiKeyInput.text.toString().trim()
-            if (apiKey.isEmpty()) {
-                Toast.makeText(this, "Insira a chave da API do Gemini.", Toast.LENGTH_SHORT).show()
+            val cleanKey = getCleanApiKey()
+            if (useAi && cleanKey.isEmpty()) {
+                Toast.makeText(this, "Cole a chave da API do Gemini ou desative o modo IA.", Toast.LENGTH_SHORT).show()
                 return@registerForActivityResult
             }
-            savePrefs(selectedLang, autoMode, apiKey)
+            savePrefs()
 
             val serviceIntent = Intent(this, OverlayService::class.java).apply {
                 putExtra("resultCode", result.resultCode)
                 putExtra("data", result.data)
                 putExtra("lang", selectedLang)
                 putExtra("autoMode", autoMode)
-                putExtra("apiKey", apiKey)
+                putExtra("useAi", useAi)
+                putExtra("apiKey", cleanKey)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent)
             } else {
                 startService(serviceIntent)
             }
-            Toast.makeText(this, "Mascote flutuante ativado! Abra o Moe Browser.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Tradutor ativado! Abra o Moe Browser.", Toast.LENGTH_LONG).show()
             moveTaskToBack(true)
         } else {
             Toast.makeText(this, "Permissão de captura negada.", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun savePrefs(lang: String, auto: Boolean, apiKey: String) {
+    private fun getCleanApiKey(): String {
+        return if (::apiKeyInput.isInitialized) {
+            apiKeyInput.text.toString().replace(Regex("\\s+"), "")
+        } else {
+            ""
+        }
+    }
+
+    private fun savePrefs() {
         getSharedPreferences("mangascan_prefs", Context.MODE_PRIVATE)
             .edit()
-            .putString("selected_lang", lang)
-            .putBoolean("auto_mode", auto)
-            .putString("gemini_api_key", apiKey)
+            .putString("selected_lang", selectedLang)
+            .putBoolean("auto_mode", autoMode)
+            .putBoolean("use_ai", useAi)
+            .putString("gemini_api_key", getCleanApiKey())
             .apply()
     }
 
@@ -94,6 +106,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @SuppressLint("DiscouragedApi")
+    private fun loadMascotIcon(imageView: ImageView) {
+        val drawableId = resources.getIdentifier("ic_mascote", "drawable", packageName)
+        val resId = if (drawableId != 0) {
+            drawableId
+        } else {
+            resources.getIdentifier("ic_mascote", "mipmap", packageName)
+        }
+        if (resId != 0) {
+            imageView.setImageResource(resId)
+        } else {
+            imageView.setImageResource(android.R.drawable.ic_menu_search)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -104,6 +131,7 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("mangascan_prefs", Context.MODE_PRIVATE)
         selectedLang = prefs.getString("selected_lang", "ja") ?: "ja"
         autoMode = prefs.getBoolean("auto_mode", true)
+        useAi = prefs.getBoolean("use_ai", true)
         val savedKey = prefs.getString("gemini_api_key", "") ?: ""
 
         val scroll = ScrollView(this).apply {
@@ -114,7 +142,7 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(22), dp(32), dp(22), dp(28))
+            setPadding(dp(22), dp(28), dp(22), dp(28))
         }
 
         val avatarRing = FrameLayout(this).apply {
@@ -124,13 +152,13 @@ class MainActivity : AppCompatActivity() {
                 setStroke(dp(3), Color.parseColor("#8ECAE6"))
             }
             setPadding(dp(5), dp(5), dp(5), dp(5))
-            layoutParams = LinearLayout.LayoutParams(dp(116), dp(116)).apply {
-                bottomMargin = dp(14)
+            layoutParams = LinearLayout.LayoutParams(dp(110), dp(110)).apply {
+                bottomMargin = dp(12)
             }
         }
 
         val mascotView = ImageView(this).apply {
-            setImageResource(R.drawable.ic_mascote)
+            loadMascotIcon(this)
             scaleType = ImageView.ScaleType.CENTER_CROP
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
@@ -158,7 +186,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             setTextColor(Color.parseColor("#6B7080"))
             gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(22))
+            setPadding(0, dp(4), 0, dp(20))
         }
 
         val configCard = LinearLayout(this).apply {
@@ -171,9 +199,18 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(18) }
         }
 
-        val keyLabel = TextView(this).apply {
-            text = "Chave da API (Gemini)"
+        val aiSwitch = Switch(this).apply {
+            text = "Usar IA (Gemini 3.5 Flash Lite)"
             textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#3A3D4D"))
+            isChecked = useAi
+            setPadding(0, 0, 0, dp(10))
+        }
+
+        val keyLabel = TextView(this).apply {
+            text = "Chave da API (Google AI Studio)"
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#3A3D4D"))
             setPadding(0, 0, 0, dp(6))
@@ -181,7 +218,7 @@ class MainActivity : AppCompatActivity() {
 
         apiKeyInput = EditText(this).apply {
             setText(savedKey)
-            hint = "Cole sua chave API aqui"
+            hint = "Cole sua chave AIza... aqui"
             textSize = 13f
             setTextColor(Color.parseColor("#3A3D4D"))
             setHintTextColor(Color.parseColor("#8B949E"))
@@ -191,7 +228,31 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(14) }
+            ).apply { bottomMargin = dp(12) }
+        }
+
+        fun updateKeyVisibility() {
+            val vis = if (useAi) View.VISIBLE else View.GONE
+            keyLabel.visibility = vis
+            apiKeyInput.visibility = vis
+        }
+        updateKeyVisibility()
+
+        aiSwitch.setOnCheckedChangeListener { _, isChecked ->
+            useAi = isChecked
+            updateKeyVisibility()
+            savePrefs()
+        }
+
+        val divider1 = View(this).apply {
+            setBackgroundColor(Color.parseColor("#448ECAE6"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(12)
+            }
         }
 
         val langLabel = TextView(this).apply {
@@ -199,7 +260,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#3A3D4D"))
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
 
         val radioTint = ColorStateList(
@@ -240,37 +301,39 @@ class MainActivity : AppCompatActivity() {
                 3 -> "ko"
                 else -> "ja"
             }
-            savePrefs(selectedLang, autoMode, apiKeyInput.text.toString().trim())
+            savePrefs()
         }
 
-        val divider = View(this).apply {
+        val divider2 = View(this).apply {
             setBackgroundColor(Color.parseColor("#448ECAE6"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(1)
             ).apply {
-                topMargin = dp(14)
+                topMargin = dp(12)
                 bottomMargin = dp(12)
             }
         }
 
         val autoSwitch = Switch(this).apply {
-            text = "Traduzir automático ao passar página"
+            text = "Traduzir automático ao parar de rolar"
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#3A3D4D"))
             isChecked = autoMode
             setOnCheckedChangeListener { _, isChecked ->
                 autoMode = isChecked
-                savePrefs(selectedLang, autoMode, apiKeyInput.text.toString().trim())
+                savePrefs()
             }
         }
 
+        configCard.addView(aiSwitch)
         configCard.addView(keyLabel)
         configCard.addView(apiKeyInput)
+        configCard.addView(divider1)
         configCard.addView(langLabel)
         configCard.addView(radioGroup)
-        configCard.addView(divider)
+        configCard.addView(divider2)
         configCard.addView(autoSwitch)
 
         fun createStyledButton(
@@ -309,7 +372,7 @@ class MainActivity : AppCompatActivity() {
                     )
                     startActivity(intent)
                 } else {
-                    Toast.makeText(this@MainActivity, "Sobreposição já está liberada!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "Sobreposição já liberada!", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -325,12 +388,11 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, "Primeiro libere a sobreposição (botão 1).", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                val apiKey = apiKeyInput.text.toString().trim()
-                if (apiKey.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "Insira a chave da API.", Toast.LENGTH_SHORT).show()
+                if (useAi && getCleanApiKey().isEmpty()) {
+                    Toast.makeText(this@MainActivity, "Cole sua chave da API do Gemini antes de iniciar.", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                savePrefs(selectedLang, autoMode, apiKey)
+                savePrefs()
                 val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
             }
@@ -349,7 +411,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tipCard = TextView(this).apply {
-            text = "Dica: toque normalmente para passar de página. Toque no mascote para traduzir/limpar e segure para fechar."
+            text = "Dica: no modo automático, os balões só atualizam depois que você solta e a rolagem para. Se preferir controlar tudo no toque, desative o automático."
             textSize = 12f
             setTextColor(Color.parseColor("#3A3D4D"))
             background = roundedBg("#FFDAC1", 14, "#3A3D4D", 1)
@@ -372,5 +434,10 @@ class MainActivity : AppCompatActivity() {
 
         scroll.addView(root)
         setContentView(scroll)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        savePrefs()
     }
 }
