@@ -1,5 +1,6 @@
 package com.example.mangascanbr
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -52,71 +53,107 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 class OverlayService : Service() {
 
-    private lateinit var windowManager: WindowManager
-    private lateinit var floatingButton: FrameLayout
-    private lateinit var statusBadge: TextView
-    private lateinit var translationContainer: FrameLayout
-    private lateinit var buttonParams: WindowManager.LayoutParams
+    private var windowManager: WindowManager? = null
+    private var floatingButton: FrameLayout? = null
+    private var statusBadge: TextView? = null
+    private var translationContainer: FrameLayout? = null
+    private var buttonParams: WindowManager.LayoutParams? = null
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var recognizer: TextRecognizer? = null
 
     private var screenWidth = 0
     private var screenHeight = 0
     private var screenDensity = 0
     private var currentLang = "ja"
     private var autoMode = true
+    private var useAi = true
     private var geminiApiKey = ""
 
-    private lateinit var recognizer: TextRecognizer
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val mainHandler = Handler(Looper.getMainLooper())
     private val translationCache = ConcurrentHashMap<String, String>()
+
     private var isTranslating = false
-    private var lastFrameSample: IntArray? = null
+    private var lastBaselineSample: IntArray? = null
+    private var pendingScrollSample: IntArray? = null
+    private var stableTicks = 0
 
     private data class DetectedBlock(val box: Rect, val text: String)
     private data class MutableBlock(val box: Rect, val parts: MutableList<DetectedBlock>)
 
+    // Só retraduz depois que a rolagem estabiliza (~700ms parada), sem apagar no meio do arrasto
     private val autoCheckRunnable = object : Runnable {
         override fun run() {
-            if (autoMode && !isTranslating) {
-                val image = imageReader?.acquireLatestImage()
-                if (image != null) {
-                    val sample = sampleFrameLuma(image)
-                    image.close()
+            if (!autoMode) return
 
-                    if (lastFrameSample == null) {
-                        lastFrameSample = sample
-                    } else if (hasScreenChanged(lastFrameSample, sample)) {
-                        lastFrameSample = null
-                        translationContainer.removeAllViews()
-                        translationContainer.visibility = View.GONE
-                        captureAndTranslate(delayMs = 250L, silentEmpty = true)
+            if (!isTranslating) {
+                val sample = acquireSampleSafely()
+                if (sample != null) {
+                    val baseline = lastBaselineSample
+                    if (baseline == null) {
+                        lastBaselineSample = sample
+                        pendingScrollSample = null
+                        stableTicks = 0
+                    } else if (hasScreenChanged(baseline, sample)) {
+                        val pending = pendingScrollSample
+                        if (pending != null && !hasScreenChanged(pending, sample)) {
+                            stableTicks++
+                        } else {
+                            pendingScrollSample = sample
+                            stableTicks = 0
+                        }
+
+                        if (stableTicks >= 2) {
+                            lastBaselineSample = null
+                            pendingScrollSample = null
+                            stableTicks = 0
+                            captureAndTranslate(silentEmpty = true)
+                        }
+                    } else {
+                        pendingScrollSample = null
+                        stableTicks = 0
                     }
                 }
             }
-            if (autoMode) {
-                mainHandler.postDelayed(this, 400L)
-            }
+
+            mainHandler.postDelayed(this, 350L)
         }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    @SuppressLint("DiscouragedApi")
+    private fun loadMascotIcon(imageView: ImageView) {
+        val drawableId = resources.getIdentifier("ic_mascote", "drawable", packageName)
+        val resId = if (drawableId != 0) {
+            drawableId
+        } else {
+            resources.getIdentifier("ic_mascote", "mipmap", packageName)
+        }
+        if (resId != 0) {
+            imageView.setImageResource(resId)
+        } else {
+            imageView.setImageResource(android.R.drawable.ic_menu_search)
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundNotification()
@@ -128,21 +165,24 @@ class OverlayService : Service() {
             @Suppress("DEPRECATION")
             intent?.getParcelableExtra("data")
         }
+
         currentLang = intent?.getStringExtra("lang") ?: "ja"
         autoMode = intent?.getBooleanExtra("autoMode", true) ?: true
-        geminiApiKey = intent?.getStringExtra("apiKey") ?: ""
+        useAi = intent?.getBooleanExtra("useAi", true) ?: true
+        geminiApiKey = (intent?.getStringExtra("apiKey") ?: "").replace(Regex("\\s+"), "")
 
-        if (resultCode != Activity.RESULT_OK || data == null || geminiApiKey.isEmpty()) {
+        if (resultCode != Activity.RESULT_OK || data == null || (useAi && geminiApiKey.isEmpty())) {
             stopSelf()
             return START_NOT_STICKY
         }
 
+        cleanupActiveSession()
         setupOcr(currentLang)
         setupScreenCapture(resultCode, data)
         setupOverlayViews()
 
         if (autoMode) {
-            mainHandler.postDelayed(autoCheckRunnable, 900L)
+            mainHandler.postDelayed(autoCheckRunnable, 1000L)
         }
 
         return START_NOT_STICKY
@@ -150,17 +190,19 @@ class OverlayService : Service() {
 
     private fun startForegroundNotification() {
         val channelId = "manga_translator_channel"
-        val channel = NotificationChannel(
-            channelId,
-            "MangaScanBR",
-            NotificationManager.IMPORTANCE_LOW
-        )
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(channel)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                channelId,
+                "MangaScanBR",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
 
         val notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("MangaScanBR ativo")
-            .setContentText("Toque no mascote para traduzir ou segure para fechar.")
+            .setContentText("Toque no mascote para traduzir/limpar ou segure para fechar.")
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .build()
 
@@ -180,39 +222,58 @@ class OverlayService : Service() {
     }
 
     private fun setupScreenCapture(resultCode: Int, data: Intent) {
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(metrics)
-        screenWidth = metrics.widthPixels
-        screenHeight = metrics.heightPixels
-        screenDensity = metrics.densityDpi
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        windowManager = wm
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.maximumWindowMetrics.bounds
+            screenWidth = bounds.width()
+            screenHeight = bounds.height()
+            screenDensity = resources.displayMetrics.densityDpi
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            screenWidth = metrics.widthPixels
+            screenHeight = metrics.heightPixels
+            screenDensity = metrics.densityDpi
+        }
 
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = mpm.getMediaProjection(resultCode, data)
-        mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+        val projection = mpm.getMediaProjection(resultCode, data)
+        mediaProjection = projection
+
+        projection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                stopSelf()
+                if (mediaProjection === projection) {
+                    stopSelf()
+                }
             }
         }, mainHandler)
 
-        imageReader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2)
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
+        val reader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 3)
+        imageReader = reader
+
+        virtualDisplay = projection?.createVirtualDisplay(
             "MangaCapture",
             screenWidth,
             screenHeight,
             screenDensity,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface,
+            reader.surface,
             null,
             null
         )
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun setupOverlayViews() {
-        translationContainer = FrameLayout(this).apply {
+        val wm = windowManager ?: return
+
+        val container = FrameLayout(this).apply {
             visibility = View.GONE
         }
+        translationContainer = container
 
         val containerParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -223,10 +284,10 @@ class OverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
-        windowManager.addView(translationContainer, containerParams)
+        wm.addView(container, containerParams)
 
         val buttonSize = dp(60)
-        floatingButton = FrameLayout(this).apply {
+        val btn = FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#FFFDF9"))
@@ -235,9 +296,10 @@ class OverlayService : Service() {
             setPadding(dp(3), dp(3), dp(3), dp(3))
             elevation = dp(6).toFloat()
         }
+        floatingButton = btn
 
         val mascotIcon = ImageView(this).apply {
-            setImageResource(R.drawable.ic_mascote)
+            loadMascotIcon(this)
             scaleType = ImageView.ScaleType.CENTER_CROP
             clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
@@ -251,8 +313,8 @@ class OverlayService : Service() {
             )
         }
 
-        statusBadge = TextView(this).apply {
-            text = "..."
+        val badge = TextView(this).apply {
+            text = if (useAi) "IA" else "..."
             textSize = 10f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFFDF9"))
@@ -269,11 +331,12 @@ class OverlayService : Service() {
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             )
         }
+        statusBadge = badge
 
-        floatingButton.addView(mascotIcon)
-        floatingButton.addView(statusBadge)
+        btn.addView(mascotIcon)
+        btn.addView(badge)
 
-        buttonParams = WindowManager.LayoutParams(
+        val params = WindowManager.LayoutParams(
             buttonSize,
             buttonSize,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -284,6 +347,7 @@ class OverlayService : Service() {
             x = dp(16)
             y = dp(160)
         }
+        buttonParams = params
 
         var initialX = 0
         var initialY = 0
@@ -296,15 +360,15 @@ class OverlayService : Service() {
             stopSelf()
         }
 
-        floatingButton.setOnTouchListener { _, event ->
+        btn.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    initialX = buttonParams.x
-                    initialY = buttonParams.y
+                    initialX = params.x
+                    initialY = params.y
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     longPressTriggered = false
-                    mainHandler.postDelayed(longPressRunnable, 900)
+                    mainHandler.postDelayed(longPressRunnable, 950)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -313,9 +377,9 @@ class OverlayService : Service() {
                     if (dx > 15 || dy > 15) {
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
-                    buttonParams.x = initialX + (event.rawX - initialTouchX).toInt()
-                    buttonParams.y = initialY + (event.rawY - initialTouchY).toInt()
-                    windowManager.updateViewLayout(floatingButton, buttonParams)
+                    params.x = initialX + (event.rawX - initialTouchX).toInt()
+                    params.y = initialY + (event.rawY - initialTouchY).toInt()
+                    wm.updateViewLayout(btn, params)
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -324,12 +388,12 @@ class OverlayService : Service() {
                         val dx = abs(event.rawX - initialTouchX)
                         val dy = abs(event.rawY - initialTouchY)
                         if (dx < 15 && dy < 15) {
-                            if (translationContainer.visibility == View.VISIBLE) {
-                                translationContainer.removeAllViews()
-                                translationContainer.visibility = View.GONE
-                                scheduleBaselineCapture()
+                            if (container.visibility == View.VISIBLE) {
+                                container.removeAllViews()
+                                container.visibility = View.GONE
+                                scheduleBaselineCapture(250L)
                             } else {
-                                captureAndTranslate(delayMs = 80L, silentEmpty = false)
+                                captureAndTranslate(silentEmpty = false)
                             }
                         }
                     }
@@ -339,25 +403,52 @@ class OverlayService : Service() {
             }
         }
 
-        windowManager.addView(floatingButton, buttonParams)
+        wm.addView(btn, params)
     }
 
+    private fun acquireSampleSafely(): IntArray? {
+        val image = try {
+            imageReader?.acquireLatestImage()
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        return try {
+            sampleFrameLuma(image)
+        } catch (_: Exception) {
+            null
+        } finally {
+            image.close()
+        }
+    }
+
+    // Amostra apenas a área central de leitura (ignora barra de status/URL e navegação)
     private fun sampleFrameLuma(image: Image): IntArray {
         val plane = image.planes[0]
         val buffer = plane.buffer
+        buffer.rewind()
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
-        val cols = 20
-        val rows = 30
+        val imgW = image.width
+        val imgH = image.height
+
+        val startX = (imgW * 0.05f).toInt()
+        val endX = (imgW * 0.95f).toInt()
+        val startY = (imgH * 0.10f).toInt()
+        val endY = (imgH * 0.88f).toInt()
+
+        val cols = 16
+        val rows = 24
         val sample = IntArray(cols * rows)
-        val stepX = (screenWidth / cols).coerceAtLeast(1)
-        val stepY = (screenHeight / rows).coerceAtLeast(1)
+        val stepX = ((endX - startX) / cols).coerceAtLeast(1)
+        val stepY = ((endY - startY) / rows).coerceAtLeast(1)
+
         var idx = 0
         for (r in 0 until rows) {
-            val y = (r * stepY).coerceAtMost(screenHeight - 1)
+            val y = (startY + r * stepY).coerceAtMost(imgH - 1)
             val rowOffset = y * rowStride
             for (c in 0 until cols) {
-                val x = (c * stepX).coerceAtMost(screenWidth - 1)
+                val x = (startX + c * stepX).coerceAtMost(imgW - 1)
                 val pos = rowOffset + x * pixelStride
                 if (pos + 2 < buffer.limit()) {
                     val red = buffer.get(pos).toInt() and 0xFF
@@ -371,28 +462,52 @@ class OverlayService : Service() {
         return sample
     }
 
-    private fun hasScreenChanged(prev: IntArray?, curr: IntArray): Boolean {
-        if (prev == null || prev.size != curr.size) return false
+    private fun hasScreenChanged(prev: IntArray, curr: IntArray): Boolean {
+        if (prev.size != curr.size) return false
         var changed = 0
         for (i in curr.indices) {
-            if (abs(curr[i] - prev[i]) > 25) {
+            if (abs(curr[i] - prev[i]) > 30) {
                 changed++
             }
         }
-        return changed.toFloat() / curr.size > 0.14f
+        return changed.toFloat() / curr.size > 0.18f
     }
 
-    private fun scheduleBaselineCapture() {
+    private fun scheduleBaselineCapture(delayMs: Long = 350L) {
         if (!autoMode) return
         mainHandler.postDelayed({
             if (!isTranslating) {
-                val img = imageReader?.acquireLatestImage()
-                if (img != null) {
-                    lastFrameSample = sampleFrameLuma(img)
-                    img.close()
+                val sample = acquireSampleSafely()
+                if (sample != null) {
+                    lastBaselineSample = sample
+                    pendingScrollSample = null
+                    stableTicks = 0
                 }
             }
-        }, 200L)
+        }, delayMs)
+    }
+
+    private fun copyImageToBitmap(image: Image): Bitmap {
+        val plane = image.planes[0]
+        val buffer = plane.buffer
+        buffer.rewind()
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val imgW = image.width
+        val imgH = image.height
+        val rowPadding = (rowStride - pixelStride * imgW).coerceAtLeast(0)
+        val paddedWidth = imgW + rowPadding / pixelStride
+
+        val fullBitmap = Bitmap.createBitmap(paddedWidth, imgH, Bitmap.Config.ARGB_8888)
+        fullBitmap.copyPixelsFromBuffer(buffer)
+
+        return if (paddedWidth == imgW) {
+            fullBitmap
+        } else {
+            val cropped = Bitmap.createBitmap(fullBitmap, 0, 0, imgW, imgH)
+            fullBitmap.recycle()
+            cropped
+        }
     }
 
     private fun cleanTextForOcr(raw: String): String {
@@ -439,10 +554,8 @@ class OverlayService : Service() {
             (overlapY >= minH * 0.35f && gapX <= dp(14)) ||
                 (overlapX >= minW * 0.45f && gapY <= dp(12))
         } else {
-            val maxVertGap = dp(18)
-            val maxHorizGap = dp(12)
-            (overlapX >= minW * 0.35f && gapY <= maxVertGap) ||
-                (overlapY >= minH * 0.55f && gapX <= maxHorizGap)
+            (overlapX >= minW * 0.35f && gapY <= dp(18)) ||
+                (overlapY >= minH * 0.55f && gapX <= dp(12))
         }
     }
 
@@ -485,21 +598,58 @@ class OverlayService : Service() {
         }
     }
 
-    private fun translateWithFlashLite(text: String, sourceLang: String): String {
-        val cacheKey = "flash35lite|$sourceLang|$text"
-        translationCache[cacheKey]?.let { return it }
+    // Traduz todos os balões da página em uma única requisição para economizar cota e manter contexto
+    private fun translateBatchWithGemini(texts: List<String>, sourceLang: String): List<String> {
+        val result = MutableList(texts.size) { "" }
+        val missingIndices = mutableListOf<Int>()
+        val missingTexts = mutableListOf<String>()
 
-        val cleanKey = geminiApiKey.replace(Regex("\\s+"), "")
-        val models = listOf(
-            "gemini-3.5-flash-lite",
-            "gemini-2.5-flash-lite"
-        )
+        for (i in texts.indices) {
+            val cached = translationCache["ai|$sourceLang|${texts[i]}"]
+            if (cached != null) {
+                result[i] = cached
+            } else {
+                missingIndices.add(i)
+                missingTexts.add(texts[i])
+            }
+        }
+
+        if (missingTexts.isEmpty()) return result
+
+        val langName = when (sourceLang) {
+            "ja" -> "japonês"
+            "ko" -> "coreano"
+            else -> "inglês"
+        }
+
+        val inputJson = JSONArray()
+        for (item in missingTexts) {
+            inputJson.put(item)
+        }
 
         val prompt = """
-            Traduza para português do Brasil (PT-BR) natural e curto, ideal para balão de mangá ($sourceLang -> pt-BR).
-            Responda somente com a tradução final, sem aspas nem explicações:
-            $text
+            Você é um tradutor de mangás para português do Brasil (PT-BR).
+            Traduza cada fala do array JSON abaixo de $langName para PT-BR natural, coloquial e conciso (próprio para balão de mangá).
+            Mantenha EXATAMENTE ${missingTexts.size} itens na mesma ordem.
+            Retorne APENAS um JSON válido no formato {"translations":["..."]}.
+            Falas:
+            $inputJson
         """.trimIndent()
+
+        val safetySettings = JSONArray().apply {
+            val categories = listOf(
+                "HARM_CATEGORY_HARASSMENT",
+                "HARM_CATEGORY_HATE_SPEECH",
+                "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+                "HARM_CATEGORY_DANGEROUS_CONTENT"
+            )
+            for (cat in categories) {
+                put(JSONObject().apply {
+                    put("category", cat)
+                    put("threshold", "BLOCK_NONE")
+                })
+            }
+        }
 
         val body = JSONObject().apply {
             put("contents", JSONArray().put(
@@ -509,91 +659,212 @@ class OverlayService : Service() {
             ))
             put("generationConfig", JSONObject().apply {
                 put("temperature", 0.2)
+                put("responseMimeType", "application/json")
             })
+            put("safetySettings", safetySettings)
         }
 
+        val models = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash"
+        )
+
+        var lastError = "Modelos Gemini indisponíveis"
+
         for (model in models) {
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$cleanKey")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$geminiApiKey")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                connectTimeout = 7000
-                readTimeout = 10000
+                connectTimeout = 9000
+                readTimeout = 15000
                 doOutput = true
             }
 
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
-            val status = conn.responseCode
-            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            conn.disconnect()
+            val status: Int
+            val responseText: String
+            try {
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+                status = conn.responseCode
+                val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+                responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            } finally {
+                conn.disconnect()
+            }
 
             if (status == 404 || status == 503 || status == 429) {
+                lastError = "HTTP $status em $model"
                 continue
             }
+
             if (status !in 200..299) {
-                throw RuntimeException("Erro Gemini ($status)")
+                val apiMsg = try {
+                    JSONObject(responseText).optJSONObject("error")?.optString("message", "") ?: ""
+                } catch (_: Exception) {
+                    ""
+                }
+                throw RuntimeException("Erro Gemini ($status): ${apiMsg.take(90)}")
             }
 
-            val json = JSONObject(responseText)
-            val translated = json.getJSONArray("candidates")
-                .getJSONObject(0)
-                .getJSONObject("content")
-                .getJSONArray("parts")
-                .getJSONObject(0)
-                .getString("text")
-                .trim()
-
-            if (translated.isNotEmpty()) {
-                translationCache[cacheKey] = translated
+            val parsedList = parseGeminiTranslations(responseText, missingTexts.size)
+            for (idx in missingIndices.indices) {
+                val originalIndex = missingIndices[idx]
+                val translated = parsedList.getOrNull(idx)?.trim().orEmpty()
+                val finalVal = if (translated.isNotEmpty()) translated else texts[originalIndex]
+                result[originalIndex] = finalVal
+                if (translated.isNotEmpty()) {
+                    translationCache["ai|$sourceLang|${texts[originalIndex]}"] = translated
+                }
             }
-            return translated
+            return result
         }
 
-        throw RuntimeException("Modelo indisponível no momento")
+        throw RuntimeException(lastError)
     }
 
-    private fun captureAndTranslate(delayMs: Long = 80L, silentEmpty: Boolean = false) {
+    private fun parseGeminiTranslations(responseText: String, expectedSize: Int): List<String> {
+        val root = JSONObject(responseText)
+        val candidates = root.optJSONArray("candidates")
+            ?: throw RuntimeException("Resposta vazia da IA")
+        if (candidates.length() == 0) {
+            throw RuntimeException("IA não retornou candidatos")
+        }
+
+        val content = candidates.getJSONObject(0).optJSONObject("content")
+            ?: throw RuntimeException("Conteúdo bloqueado ou vazio na IA")
+        val parts = content.optJSONArray("parts")
+            ?: throw RuntimeException("Partes ausentes na resposta da IA")
+
+        val rawTextBuilder = StringBuilder()
+        for (i in 0 until parts.length()) {
+            rawTextBuilder.append(parts.getJSONObject(i).optString("text", ""))
+        }
+
+        val cleaned = rawTextBuilder.toString()
+            .trim()
+            .replace(Regex("^```(?:json)?\\s*"), "")
+            .replace(Regex("\\s*```$"), "")
+            .trim()
+
+        val jsonArray: JSONArray = if (cleaned.startsWith("[")) {
+            JSONArray(cleaned)
+        } else {
+            val obj = JSONObject(cleaned)
+            obj.optJSONArray("translations")
+                ?: obj.optJSONArray("traducoes")
+                ?: run {
+                    var found: JSONArray? = null
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val arr = obj.optJSONArray(keys.next())
+                        if (arr != null) {
+                            found = arr
+                            break
+                        }
+                    }
+                    found ?: throw RuntimeException("Formato JSON inesperado da IA")
+                }
+        }
+
+        val out = mutableListOf<String>()
+        for (i in 0 until expectedSize) {
+            out.add(if (i < jsonArray.length()) jsonArray.optString(i, "") else "")
+        }
+        return out
+    }
+
+    private fun translateWithGoogleOnline(text: String, sourceLang: String): String {
+        val cacheKey = "gt|$sourceLang|$text"
+        translationCache[cacheKey]?.let { return it }
+
+        val encoded = URLEncoder.encode(text, "UTF-8")
+        val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sourceLang&tl=pt&dt=t&q=$encoded")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("User-Agent", "Mozilla/5.0")
+            connectTimeout = 7000
+            readTimeout = 7000
+        }
+
+        val status: Int
+        val responseText: String
+        try {
+            status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        } finally {
+            conn.disconnect()
+        }
+
+        if (status !in 200..299) {
+            throw RuntimeException("Erro Google Tradutor ($status)")
+        }
+
+        val sentencesArray = JSONArray(responseText).getJSONArray(0)
+        val result = StringBuilder()
+        for (i in 0 until sentencesArray.length()) {
+            result.append(sentencesArray.getJSONArray(i).optString(0, ""))
+        }
+        val finalText = result.toString().trim()
+        if (finalText.isNotEmpty()) {
+            translationCache[cacheKey] = finalText
+        }
+        return finalText
+    }
+
+    private fun captureAndTranslate(silentEmpty: Boolean) {
+        val btn = floatingButton ?: return
+        val container = translationContainer ?: return
+        val ocr = recognizer ?: return
         if (isTranslating) return
+
         isTranslating = true
-        floatingButton.visibility = View.INVISIBLE
-        translationContainer.visibility = View.GONE
+        btn.visibility = View.INVISIBLE
+        container.visibility = View.GONE
+
+        // Descarta frame antigo para garantir captura limpa sem os balões
+        try {
+            imageReader?.acquireLatestImage()?.close()
+        } catch (_: Exception) {
+        }
 
         mainHandler.postDelayed({
-            val image = imageReader?.acquireLatestImage()
-            floatingButton.visibility = View.VISIBLE
+            val bitmap: Bitmap? = try {
+                val image = imageReader?.acquireLatestImage()
+                if (image != null) {
+                    try {
+                        copyImageToBitmap(image)
+                    } finally {
+                        image.close()
+                    }
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
 
-            if (image == null) {
+            btn.visibility = View.VISIBLE
+
+            if (bitmap == null) {
                 isTranslating = false
                 if (!silentEmpty) {
                     Toast.makeText(this, "Não foi possível capturar a tela. Tente novamente.", Toast.LENGTH_SHORT).show()
                 }
-                scheduleBaselineCapture()
+                scheduleBaselineCapture(300L)
                 return@postDelayed
             }
 
-            val planes = image.planes
-            val buffer = planes[0].buffer
-            val pixelStride = planes[0].pixelStride
-            val rowStride = planes[0].rowStride
-            val rowPadding = rowStride - pixelStride * screenWidth
+            statusBadge?.visibility = View.VISIBLE
 
-            val bitmap = Bitmap.createBitmap(
-                screenWidth + rowPadding / pixelStride,
-                screenHeight,
-                Bitmap.Config.ARGB_8888
-            )
-            bitmap.copyPixelsFromBuffer(buffer)
-            image.close()
-
-            val croppedBitmap = Bitmap.createBitmap(bitmap, 0, 0, screenWidth, screenHeight)
-            bitmap.recycle()
-
-            statusBadge.visibility = View.VISIBLE
             serviceScope.launch {
                 try {
-                    val visionText = recognizer.process(InputImage.fromBitmap(croppedBitmap, 0)).await()
-                    croppedBitmap.recycle()
+                    val visionText = try {
+                        ocr.process(InputImage.fromBitmap(bitmap, 0)).await()
+                    } finally {
+                        bitmap.recycle()
+                    }
 
                     val rawBlocks = mutableListOf<DetectedBlock>()
                     for (block in visionText.textBlocks) {
@@ -609,91 +880,140 @@ class OverlayService : Service() {
                     val blocks = mergeNearbyBlocks(rawBlocks)
 
                     if (blocks.isEmpty()) {
+                        container.removeAllViews()
+                        container.visibility = View.GONE
                         if (!silentEmpty) {
                             Toast.makeText(this@OverlayService, "Nenhum texto encontrado.", Toast.LENGTH_SHORT).show()
                         }
                         return@launch
                     }
 
-                    val translations = coroutineScope {
-                        blocks.map { block ->
-                            async(Dispatchers.IO) {
-                                try {
-                                    translateWithFlashLite(block.text, currentLang)
-                                } catch (_: Exception) {
-                                    block.text
+                    val translations: List<String> = if (useAi) {
+                        withContext(Dispatchers.IO) {
+                            translateBatchWithGemini(blocks.map { it.text }, currentLang)
+                        }
+                    } else {
+                        coroutineScope {
+                            blocks.map { block ->
+                                async(Dispatchers.IO) {
+                                    try {
+                                        translateWithGoogleOnline(block.text, currentLang)
+                                    } catch (_: Exception) {
+                                        block.text
+                                    }
                                 }
-                            }
-                        }.awaitAll()
+                            }.awaitAll()
+                        }
                     }
 
-                    translationContainer.removeAllViews()
-                    for (i in blocks.indices) {
-                        val box = blocks[i].box
-                        val translated = translations[i]
-
-                        val bubbleBg = GradientDrawable().apply {
-                            setColor(Color.parseColor("#FAFFFDF9"))
-                            cornerRadius = 14f
-                            setStroke(2, Color.parseColor("#553A3D4D"))
-                        }
-
-                        val tv = TextView(this@OverlayService).apply {
-                            text = translated
-                            setTextColor(Color.parseColor("#3A3D4D"))
-                            background = bubbleBg
-                            setPadding(6, 4, 6, 4)
-                            gravity = Gravity.CENTER
-                            typeface = Typeface.DEFAULT_BOLD
-                            includeFontPadding = false
-                            setLineSpacing(0f, 0.92f)
-                        }
-
-                        TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
-                            tv,
-                            7,
-                            15,
-                            1,
-                            TypedValue.COMPLEX_UNIT_SP
-                        )
-
-                        val padX = 4
-                        val padY = 3
-                        val width = (box.width() + padX * 2).coerceAtLeast(44).coerceAtMost(screenWidth - 12)
-                        val height = (box.height() + padY * 2).coerceAtLeast(32).coerceAtMost(screenHeight - 12)
-                        val left = (box.left - padX).coerceIn(4, (screenWidth - width - 4).coerceAtLeast(4))
-                        val top = (box.top - padY).coerceIn(4, (screenHeight - height - 4).coerceAtLeast(4))
-
-                        val lp = FrameLayout.LayoutParams(width, height).apply {
-                            leftMargin = left
-                            topMargin = top
-                        }
-                        translationContainer.addView(tv, lp)
-                    }
-
-                    translationContainer.visibility = View.VISIBLE
+                    renderBubbles(container, blocks, translations)
                 } catch (e: Exception) {
-                    if (!silentEmpty) {
-                        Toast.makeText(this@OverlayService, "Erro: ${e.message}", Toast.LENGTH_LONG).show()
-                    }
+                    Toast.makeText(
+                        this@OverlayService,
+                        e.message ?: "Erro ao traduzir",
+                        Toast.LENGTH_LONG
+                    ).show()
                 } finally {
-                    statusBadge.visibility = View.GONE
+                    statusBadge?.visibility = View.GONE
                     isTranslating = false
-                    scheduleBaselineCapture()
+                    scheduleBaselineCapture(350L)
                 }
             }
-        }, delayMs)
+        }, 120L)
+    }
+
+    private fun renderBubbles(
+        container: FrameLayout,
+        blocks: List<DetectedBlock>,
+        translations: List<String>
+    ) {
+        container.removeAllViews()
+
+        for (i in blocks.indices) {
+            val box = blocks[i].box
+            val translated = translations.getOrElse(i) { blocks[i].text }
+
+            val tv = TextView(this).apply {
+                text = translated
+                setTextColor(Color.parseColor("#3A3D4D"))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#FAFFFDF9"))
+                    cornerRadius = 14f
+                    setStroke(2, Color.parseColor("#553A3D4D"))
+                }
+                setPadding(6, 4, 6, 4)
+                gravity = Gravity.CENTER
+                typeface = Typeface.DEFAULT_BOLD
+                includeFontPadding = false
+                setLineSpacing(0f, 0.92f)
+            }
+
+            TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+                tv,
+                7,
+                15,
+                1,
+                TypedValue.COMPLEX_UNIT_SP
+            )
+
+            val padX = 4
+            val padY = 3
+            val width = (box.width() + padX * 2).coerceAtLeast(44).coerceAtMost(screenWidth - 12)
+            val height = (box.height() + padY * 2).coerceAtLeast(32).coerceAtMost(screenHeight - 12)
+            val left = (box.left - padX).coerceIn(4, (screenWidth - width - 4).coerceAtLeast(4))
+            val top = (box.top - padY).coerceIn(4, (screenHeight - height - 4).coerceAtLeast(4))
+
+            val lp = FrameLayout.LayoutParams(width, height).apply {
+                leftMargin = left
+                topMargin = top
+            }
+            container.addView(tv, lp)
+        }
+
+        container.visibility = View.VISIBLE
+    }
+
+    private fun cleanupActiveSession() {
+        mainHandler.removeCallbacksAndMessages(null)
+        isTranslating = false
+        lastBaselineSample = null
+        pendingScrollSample = null
+        stableTicks = 0
+
+        val wm = windowManager
+        floatingButton?.let {
+            try {
+                wm?.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
+        translationContainer?.let {
+            try {
+                wm?.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
+        floatingButton = null
+        statusBadge = null
+        translationContainer = null
+
+        virtualDisplay?.release()
+        virtualDisplay = null
+
+        imageReader?.close()
+        imageReader = null
+
+        val oldProjection = mediaProjection
+        mediaProjection = null
+        oldProjection?.stop()
+
+        recognizer?.close()
+        recognizer = null
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        mainHandler.removeCallbacksAndMessages(null)
+        cleanupActiveSession()
         serviceScope.cancel()
-        if (::floatingButton.isInitialized) windowManager.removeView(floatingButton)
-        if (::translationContainer.isInitialized) windowManager.removeView(translationContainer)
-        virtualDisplay?.release()
-        imageReader?.close()
-        mediaProjection?.stop()
-        recognizer.close()
     }
 }
