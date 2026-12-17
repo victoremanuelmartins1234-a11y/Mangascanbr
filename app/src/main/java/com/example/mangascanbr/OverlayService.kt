@@ -25,6 +25,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
@@ -89,45 +90,56 @@ class OverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val translationCache = ConcurrentHashMap<String, String>()
 
-    private var isTranslating = false
-    private var lastBaselineSample: IntArray? = null
-    private var lastMotionTimeMs = 0L
-    private var clearedForScroll = false
-
     private data class DetectedBlock(val box: Rect, val text: String)
     private data class MutableBlock(val box: Rect, val parts: MutableList<DetectedBlock>)
+    private data class ActiveBubble(
+        val view: TextView,
+        val box: Rect,
+        val normalizedSource: String
+    )
 
-    // Limpa os balões ao iniciar a rolagem e dispara a tradução assim que o movimento para por ~200ms
+    private val activeBubbles = mutableListOf<ActiveBubble>()
+
+    private var isTranslating = false
+    private var lastSample: IntArray? = null
+    private var lastMoveTimeMs = 0L
+    private var hasPendingScroll = false
+
+    // Acompanha rolagem/zoom mantendo balões existentes, removendo os que saem em cima e traduzindo só o que surge embaixo
     private val autoCheckRunnable = object : Runnable {
         override fun run() {
             if (!autoMode) return
 
             if (!isTranslating) {
-                val sample = acquireSampleSafely()
-                if (sample != null) {
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    val baseline = lastBaselineSample
-                    if (baseline == null) {
-                        lastBaselineSample = sample
-                        lastMotionTimeMs = now
-                        clearedForScroll = false
-                    } else if (hasScreenChanged(baseline, sample)) {
-                        if (!clearedForScroll) {
-                            translationContainer?.removeAllViews()
-                            translationContainer?.visibility = View.GONE
-                            clearedForScroll = true
+                val curr = acquireSampleSafely()
+                if (curr != null) {
+                    val prev = lastSample
+                    val now = SystemClock.elapsedRealtime()
+
+                    if (prev == null) {
+                        lastSample = curr
+                    } else {
+                        val shiftPx = estimateVerticalShiftPx(prev, curr)
+                        val changedRatio = diffRatio(prev, curr)
+
+                        if (abs(shiftPx) >= dp(14) || changedRatio > 0.06f) {
+                            if (abs(shiftPx) >= dp(8)) {
+                                shiftAndPruneBubbles(shiftPx)
+                            }
+                            lastSample = curr
+                            lastMoveTimeMs = now
+                            hasPendingScroll = true
+                        } else if (hasPendingScroll && (now - lastMoveTimeMs) >= 220L) {
+                            lastSample = curr
+                            hasPendingScroll = false
+                            val bottomOnly = activeBubbles.isNotEmpty() && shiftPx <= 0
+                            captureAndTranslate(silentEmpty = true, bottomOnly = bottomOnly)
                         }
-                        lastBaselineSample = sample
-                        lastMotionTimeMs = now
-                    } else if (clearedForScroll && (now - lastMotionTimeMs) >= 200L) {
-                        lastBaselineSample = sample
-                        clearedForScroll = false
-                        captureAndTranslate(silentEmpty = true)
                     }
                 }
             }
 
-            mainHandler.postDelayed(this, 140L)
+            mainHandler.postDelayed(this, 130L)
         }
     }
 
@@ -197,7 +209,7 @@ class OverlayService : Service() {
 
         val notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("MangaScanBR ativo")
-            .setContentText("Role a página para atualizar os balões ou toque no mascote.")
+            .setContentText("Role ou dê zoom: balões seguem e o que sai em cima some.")
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .build()
 
@@ -383,12 +395,12 @@ class OverlayService : Service() {
                         val dx = abs(event.rawX - initialTouchX)
                         val dy = abs(event.rawY - initialTouchY)
                         if (dx < 15 && dy < 15) {
-                            if (container.visibility == View.VISIBLE) {
-                                container.removeAllViews()
-                                container.visibility = View.GONE
-                                scheduleBaselineCapture(200L)
+                            if (activeBubbles.isNotEmpty()) {
+                                clearAllBubbles()
+                                lastSample = acquireSampleSafely()
+                                hasPendingScroll = false
                             } else {
-                                captureAndTranslate(silentEmpty = false)
+                                captureAndTranslate(silentEmpty = false, bottomOnly = false)
                             }
                         }
                     }
@@ -399,6 +411,50 @@ class OverlayService : Service() {
         }
 
         wm.addView(btn, params)
+    }
+
+    private fun clearAllBubbles() {
+        activeBubbles.clear()
+        translationContainer?.removeAllViews()
+        translationContainer?.visibility = View.GONE
+    }
+
+    // Desloca balões na direção do movimento e remove os que saem pela borda superior ou inferior
+    private fun shiftAndPruneBubbles(deltaY: Int) {
+        val container = translationContainer ?: return
+        if (activeBubbles.isEmpty()) return
+
+        val topCutoff = dp(36)
+        val bottomCutoff = screenHeight - dp(24)
+        val iterator = activeBubbles.iterator()
+
+        while (iterator.hasNext()) {
+            val item = iterator.next()
+            item.box.offset(0, deltaY)
+            if (item.box.bottom <= topCutoff || item.box.top >= bottomCutoff) {
+                container.removeView(item.view)
+                iterator.remove()
+            } else {
+                val lp = item.view.layoutParams as? FrameLayout.LayoutParams
+                if (lp != null) {
+                    val padX = 4
+                    val padY = 3
+                    val width = (item.box.width() + padX * 2).coerceAtLeast(44).coerceAtMost(screenWidth - 12)
+                    val height = (item.box.height() + padY * 2).coerceAtLeast(32).coerceAtMost(screenHeight - 12)
+                    val left = (item.box.left - padX).coerceIn(4, (screenWidth - width - 4).coerceAtLeast(4))
+                    val top = (item.box.top - padY).coerceIn(4, (screenHeight - height - 4).coerceAtLeast(4))
+                    lp.width = width
+                    lp.height = height
+                    lp.leftMargin = left
+                    lp.topMargin = top
+                    item.view.layoutParams = lp
+                }
+            }
+        }
+
+        if (activeBubbles.isEmpty()) {
+            container.visibility = View.GONE
+        }
     }
 
     private fun acquireSampleSafely(): IntArray? {
@@ -426,13 +482,13 @@ class OverlayService : Service() {
         val imgW = image.width
         val imgH = image.height
 
-        val startX = (imgW * 0.05f).toInt()
-        val endX = (imgW * 0.95f).toInt()
-        val startY = (imgH * 0.10f).toInt()
-        val endY = (imgH * 0.88f).toInt()
+        val startX = (imgW * 0.06f).toInt()
+        val endX = (imgW * 0.94f).toInt()
+        val startY = (imgH * 0.08f).toInt()
+        val endY = (imgH * 0.90f).toInt()
 
         val cols = 16
-        val rows = 24
+        val rows = 28
         val sample = IntArray(cols * rows)
         val stepX = ((endX - startX) / cols).coerceAtLeast(1)
         val stepY = ((endY - startY) / rows).coerceAtLeast(1)
@@ -456,34 +512,59 @@ class OverlayService : Service() {
         return sample
     }
 
-    private fun hasScreenChanged(prev: IntArray, curr: IntArray): Boolean {
-        if (prev.size != curr.size) return false
+    private fun diffRatio(prev: IntArray, curr: IntArray): Float {
+        if (prev.size != curr.size || curr.isEmpty()) return 0f
         var changed = 0
         for (i in curr.indices) {
             if (abs(curr[i] - prev[i]) > 22) {
                 changed++
             }
         }
-        return changed.toFloat() / curr.size > 0.08f
+        return changed.toFloat() / curr.size
     }
 
-    private fun scheduleBaselineCapture(delayMs: Long = 200L) {
-        if (!autoMode) return
-        mainHandler.postDelayed({
-            if (!isTranslating) {
-                val sample = acquireSampleSafely()
-                if (sample != null) {
-                    lastBaselineSample = sample
-                    lastMotionTimeMs = android.os.SystemClock.elapsedRealtime()
-                    clearedForScroll = false
+    // Estima deslocamento vertical em pixels de tela (negativo = rolou para baixo, conteúdo subiu)
+    private fun estimateVerticalShiftPx(prev: IntArray, curr: IntArray): Int {
+        val cols = 16
+        val rows = 28
+        if (prev.size != cols * rows || curr.size != cols * rows) return 0
+
+        val stepY = (screenHeight * 0.82f) / rows
+        var bestShiftRows = 0
+        var bestScore = Float.MAX_VALUE
+
+        for (shift in -8..8) {
+            if (shift == 0) continue
+            var sum = 0f
+            var count = 0
+            for (r in 0 until rows) {
+                val targetR = r + shift
+                if (targetR !in 0 until rows) continue
+                for (c in 0 until cols) {
+                    val a = prev[r * cols + c]
+                    val b = curr[targetR * cols + c]
+                    sum += abs(a - b)
+                    count++
                 }
             }
-        }, delayMs)
+            if (count > 0) {
+                val avg = sum / count
+                if (avg < bestScore) {
+                    bestScore = avg
+                    bestShiftRows = shift
+                }
+            }
+        }
+
+        return if (bestScore < 28f) (bestShiftRows * stepY).toInt() else 0
+    }
+
+    private fun normalizeText(text: String): String {
+        return text.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{N}]+"), "")
     }
 
     private fun normalizeCacheKey(sourceLang: String, text: String, prefix: String): String {
-        val compact = text.lowercase(Locale.ROOT).replace(Regex("[^\\p{L}\\p{N}]+"), "")
-        return "$prefix|$sourceLang|$compact"
+        return "$prefix|$sourceLang|${normalizeText(text)}"
     }
 
     private fun copyImageToBitmap(image: Image): Bitmap {
@@ -821,10 +902,25 @@ class OverlayService : Service() {
                 badge.text = if (useAi) "IA" else "..."
                 badge.visibility = View.GONE
             }
-        }, 650L)
+        }, 550L)
     }
 
-    private fun captureAndTranslate(silentEmpty: Boolean) {
+    private fun isAlreadyCovered(block: DetectedBlock): Boolean {
+        val norm = normalizeText(block.text)
+        for (existing in activeBubbles) {
+            if (existing.normalizedSource == norm && norm.isNotEmpty()) return true
+            val overlapX = minOf(existing.box.right, block.box.right) - maxOf(existing.box.left, block.box.left)
+            val overlapY = minOf(existing.box.bottom, block.box.bottom) - maxOf(existing.box.top, block.box.top)
+            if (overlapX > 0 && overlapY > 0) {
+                val area = overlapX * overlapY
+                val blockArea = (block.box.width() * block.box.height()).coerceAtLeast(1)
+                if (area.toFloat() / blockArea > 0.35f) return true
+            }
+        }
+        return false
+    }
+
+    private fun captureAndTranslate(silentEmpty: Boolean, bottomOnly: Boolean) {
         val btn = floatingButton ?: return
         val container = translationContainer ?: return
         val ocr = recognizer ?: return
@@ -832,8 +928,7 @@ class OverlayService : Service() {
 
         isTranslating = true
         btn.visibility = View.INVISIBLE
-        container.removeAllViews()
-        container.visibility = View.GONE
+        container.visibility = View.INVISIBLE
 
         try {
             imageReader?.acquireLatestImage()?.close()
@@ -857,13 +952,16 @@ class OverlayService : Service() {
             }
 
             btn.visibility = View.VISIBLE
+            if (activeBubbles.isNotEmpty()) {
+                container.visibility = View.VISIBLE
+            }
 
             if (bitmap == null) {
                 isTranslating = false
                 if (!silentEmpty) {
                     Toast.makeText(this, "Não foi possível capturar a tela. Tente novamente.", Toast.LENGTH_SHORT).show()
                 }
-                scheduleBaselineCapture(200L)
+                lastSample = acquireSampleSafely()
                 return@postDelayed
             }
 
@@ -879,8 +977,11 @@ class OverlayService : Service() {
                     }
 
                     val rawBlocks = mutableListOf<DetectedBlock>()
+                    val minBottomForScroll = if (bottomOnly) (screenHeight * 0.45f).toInt() else 0
+
                     for (block in visionText.textBlocks) {
                         val box = block.boundingBox ?: continue
+                        if (bottomOnly && box.centerY() < minBottomForScroll) continue
                         val rawJoined = block.lines.joinToString("\n") { it.text }
                         val cleaned = cleanTextForOcr(rawJoined)
                         if (cleaned.isEmpty()) continue
@@ -889,13 +990,16 @@ class OverlayService : Service() {
                         rawBlocks.add(DetectedBlock(box, cleaned))
                     }
 
-                    val blocks = mergeNearbyBlocks(rawBlocks)
+                    val merged = mergeNearbyBlocks(rawBlocks)
+                    val newBlocks = if (bottomOnly) {
+                        merged.filter { !isAlreadyCovered(it) }
+                    } else {
+                        merged
+                    }
 
-                    if (blocks.isEmpty()) {
-                        container.removeAllViews()
-                        container.visibility = View.GONE
+                    if (newBlocks.isEmpty()) {
                         statusBadge?.visibility = View.GONE
-                        if (!silentEmpty) {
+                        if (!silentEmpty && activeBubbles.isEmpty()) {
                             Toast.makeText(this@OverlayService, "Nenhum texto encontrado.", Toast.LENGTH_SHORT).show()
                         }
                         return@launch
@@ -903,11 +1007,11 @@ class OverlayService : Service() {
 
                     val translations: List<String> = if (useAi) {
                         withContext(Dispatchers.IO) {
-                            translateBatchWithGemini(blocks.map { it.text }, currentLang)
+                            translateBatchWithGemini(newBlocks.map { it.text }, currentLang)
                         }
                     } else {
                         coroutineScope {
-                            blocks.map { block ->
+                            newBlocks.map { block ->
                                 async(Dispatchers.IO) {
                                     try {
                                         translateWithGoogleOnline(block.text, currentLang)
@@ -919,7 +1023,7 @@ class OverlayService : Service() {
                         }
                     }
 
-                    renderBubbles(container, blocks, translations)
+                    appendBubbles(container, newBlocks, translations, replaceExisting = !bottomOnly)
                     flashDoneBadge()
                 } catch (e: Exception) {
                     statusBadge?.visibility = View.GONE
@@ -930,21 +1034,25 @@ class OverlayService : Service() {
                     ).show()
                 } finally {
                     isTranslating = false
-                    scheduleBaselineCapture(200L)
+                    lastSample = acquireSampleSafely()
                 }
             }
         }, 70L)
     }
 
-    private fun renderBubbles(
+    private fun appendBubbles(
         container: FrameLayout,
         blocks: List<DetectedBlock>,
-        translations: List<String>
+        translations: List<String>,
+        replaceExisting: Boolean
     ) {
-        container.removeAllViews()
+        if (replaceExisting) {
+            activeBubbles.clear()
+            container.removeAllViews()
+        }
 
         for (i in blocks.indices) {
-            val box = blocks[i].box
+            val box = Rect(blocks[i].box)
             val translated = translations.getOrElse(i) { blocks[i].text }
 
             val tv = TextView(this).apply {
@@ -982,6 +1090,7 @@ class OverlayService : Service() {
                 topMargin = top
             }
             container.addView(tv, lp)
+            activeBubbles.add(ActiveBubble(tv, box, normalizeText(blocks[i].text)))
         }
 
         container.visibility = View.VISIBLE
@@ -990,9 +1099,10 @@ class OverlayService : Service() {
     private fun cleanupActiveSession() {
         mainHandler.removeCallbacksAndMessages(null)
         isTranslating = false
-        lastBaselineSample = null
-        lastMotionTimeMs = 0L
-        clearedForScroll = false
+        lastSample = null
+        lastMoveTimeMs = 0L
+        hasPendingScroll = false
+        activeBubbles.clear()
 
         val wm = windowManager
         floatingButton?.let {
