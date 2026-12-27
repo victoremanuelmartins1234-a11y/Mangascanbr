@@ -398,6 +398,28 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val btnWebReader = createStyledButton(
+            "3. Abrir Leitor Web (Zoom + Rolagem)",
+            "#FFDAC1",
+            "#3A3D4D",
+            "#3A3D4D"
+        ).apply {
+            setOnClickListener {
+                val cleanKey = getCleanApiKey()
+                if (useAi && cleanKey.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "Cole sua chave da API do Gemini antes de abrir o leitor.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                savePrefs()
+                val intent = Intent(this@MainActivity, ReaderActivity::class.java).apply {
+                    putExtra("apiKey", cleanKey)
+                    putExtra("lang", selectedLang)
+                    putExtra("url", "https://www.google.com")
+                }
+                startActivity(intent)
+            }
+        }
+
         val btnStop = createStyledButton(
             "Parar Tradutor",
             "#E63946",
@@ -411,7 +433,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tipCard = TextView(this).apply {
-            text = "Dica: no modo automático, os balões só atualizam depois que você solta e a rolagem para. Se preferir controlar tudo no toque, desative o automático."
+            text = "Dica: use o botão 3 para ler com zoom e tradução colada nas imagens. O modo flutuante continua disponível no botão 2."
             textSize = 12f
             setTextColor(Color.parseColor("#3A3D4D"))
             background = roundedBg("#FFDAC1", 14, "#3A3D4D", 1)
@@ -429,6 +451,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(configCard)
         root.addView(btnOverlay)
         root.addView(btnStart)
+        root.addView(btnWebReader)
         root.addView(btnStop)
         root.addView(tipCard)
 
