@@ -12,7 +12,9 @@
         android:label="Manga Scan Translator"
         android:supportsRtl="true"
         android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
-
+<activity
+    android:name=".ReaderActivity"
+    android:exported="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true">
